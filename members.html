@@ -8,7 +8,7 @@
     <meta http-equiv="Expires" content="0">
     <script>
         (function () {
-            var BUILD = '20260913';
+            var BUILD = '20261213';
             var key = 'scsmembers_build';
             try {
                 var prev = localStorage.getItem(key);
@@ -6646,7 +6646,8 @@
             const { data: uploads } = await supabaseClient
                 .from('id_uploads')
                 .select('storage_path')
-                .eq('user_id', userId);
+                .eq('user_id', userId)
+                .eq('status', 'pending');
 
             (uploads || []).forEach((row) => {
                 if (isPendingIdStoragePath(row.storage_path)) {
@@ -7187,9 +7188,11 @@
 
                     if (error) throw error;
 
+                    const uploadSyncPayload = { status: 'approved' };
+                    if (finalUrl && !isPendingIdStoragePath(finalUrl)) uploadSyncPayload.storage_path = finalUrl;
                     const { error: uploadSyncError } = await supabaseClient
                         .from('id_uploads')
-                        .update({ status: 'approved' })
+                        .update(uploadSyncPayload)
                         .eq('user_id', doc.user_id)
                         .eq('status', 'pending');
                     if (uploadSyncError) {
@@ -7230,9 +7233,11 @@
 
                     if (insertError) throw insertError;
 
+                    const uploadApprovePayload = { status: 'approved' };
+                    if (finalUrl && !isPendingIdStoragePath(finalUrl)) uploadApprovePayload.storage_path = finalUrl;
                     await supabaseClient
                         .from('id_uploads')
-                        .update({ status: 'approved' })
+                        .update(uploadApprovePayload)
                         .eq('id', docId);
 
                     await purgePendingIdDocumentRows(upload.user_id, approvedDoc?.id);
