@@ -4176,13 +4176,11 @@
             : '';
         const missingHtml = missing.length
             ? `<div class="ar-supplemental-muted" style="color:#b91c1c">
-                    <p class="font-semibold">Some items are still missing. Fill them in above before confirming:</p>
+                    <p class="font-semibold">Some items look missing. Fill them in above, or confirm below if everything your student needs is entered:</p>
                     <ul style="list-style:disc;padding-left:1.25rem">${missing.map((item) => `<li>${escapeHtml(item)}</li>`).join('')}</ul>
                </div>`
             : '';
-        const confirmHtml = missing.length
-            ? ''
-            : `<input type="text" id="ack-confirm-${yearRecord.id}" class="ar-supplemental-input" placeholder="Parent full name">
+        const confirmHtml = `<input type="text" id="ack-confirm-${yearRecord.id}" class="ar-supplemental-input" placeholder="Parent full name">
                <button type="button" class="ar-supplemental-btn ar-supplemental-btn--primary"
                        onclick="window.AcademicRecords.confirmYearFromSection('${yearRecord.id}', this)">Confirm the whole year is correct</button>`;
         return `
@@ -4273,6 +4271,45 @@
         }
     }
 
+    async function askConfirmDespiteMissing(missing) {
+        const message = [
+            'Some subjects or grades look missing:',
+            '',
+            ...missing.map((item) => `• ${item}`),
+            '',
+            'If your student does not take one of these, or everything they need is entered, click the button below to confirm the whole year. Otherwise, go back and finish entering them.',
+        ].join('\n');
+        const resetMessageStyle = () => {
+            const messageEl = document.getElementById('app-dialog-message');
+            if (messageEl) {
+                messageEl.style.whiteSpace = '';
+                messageEl.style.textAlign = '';
+            }
+        };
+        if (typeof window.showAppConfirm !== 'function') {
+            return window.confirm(message);
+        }
+        try {
+            // showAppConfirm creates the dialog synchronously, so style it right after opening.
+            const pending = window.showAppConfirm({
+                title: 'Some subjects or grades look missing',
+                message,
+                confirmLabel: 'I confirm all the subjects and grades I need are entered',
+                cancelLabel: 'Go back and edit',
+                tone: 'primary',
+            });
+            const openedMessageEl = document.getElementById('app-dialog-message');
+            if (openedMessageEl) {
+                openedMessageEl.style.whiteSpace = 'pre-line';
+                openedMessageEl.style.textAlign = 'left';
+            }
+            const ok = await pending;
+            return Boolean(ok);
+        } finally {
+            resetMessageStyle();
+        }
+    }
+
     async function confirmYearFromSection(yearRecordId, triggerEl) {
         const table = document.querySelector(`table[data-year-record-id="${yearRecordId}"]`);
         const ack = triggerEl?.closest('.ar-submit-panel')?.querySelector('input[id^="ack-confirm-"]')
@@ -4307,10 +4344,14 @@
             const entries = collectEntriesFromTable(table);
             const attendance = collectAttendanceFromPanel(yearRecordId);
             const gradeLevel = yearRecord.grade_level;
-            validateEntriesForSubmit(entries, yearRecord, gradeLevel, '2');
+            // Soft block: missing courses or grades are listed in a popup. The year is locked
+            // only if the family clicks the extra confirmation button there.
             const missing = yearCompletionMissingItems(entries, attendance, gradeLevel);
             if (missing.length) {
-                throw new Error(missingItemsMessage('The year is not complete yet, so it was not confirmed. Please finish the following:', missing));
+                const proceed = await askConfirmDespiteMissing(missing);
+                if (!proceed) return;
+            } else {
+                validateEntriesForSubmit(entries, yearRecord, gradeLevel, '2');
             }
 
             await saveGradeEntries(entries, gradeLevel);
@@ -4576,6 +4617,114 @@
         }
     }
 
+    const CHANGE_LOG_EVENT_LABELS = {
+        record_created: 'Record created',
+        record_deleted: 'Record deleted',
+        semester_1_submitted: 'Semester 1 submitted',
+        semester_2_submitted: 'Semester 2 submitted',
+        year_confirmed: 'Whole year confirmed',
+        year_confirmed_with_missing: 'Whole year confirmed with missing items',
+        admin_reopened: 'Reopened by admin',
+        course_added: 'Course row added',
+        course_removed: 'Course row removed',
+        course_edited: 'Course changed',
+        grade_edited: 'Grade changed',
+        attendance_edited: 'Attendance changed',
+        lock_changed: 'Lock changed',
+    };
+
+    const CHANGE_LOG_FIELD_LABELS = {
+        course_name: 'Course name',
+        course_type: 'Course type',
+        semester_1_grade: 'Semester 1 grade',
+        semester_2_grade: 'Semester 2 grade',
+        final_grade: 'Final grade',
+        semester_1_attendance_days: 'Semester 1 attendance',
+        semester_2_attendance_days: 'Semester 2 attendance',
+        semester_1_submitted_at: 'Semester 1 submitted',
+        semester_2_submitted_at: 'Semester 2 submitted',
+        year_locked: 'Year lock',
+        semester_1_locked: 'Semester 1 lock',
+        locks: 'Locks',
+    };
+
+    function formatChangeLogTime(value) {
+        if (!value) return '';
+        const date = new Date(value);
+        if (Number.isNaN(date.getTime())) return String(value);
+        return date.toLocaleString('en-US', {
+            timeZone: 'America/Chicago',
+            month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit',
+        }) + ' CT';
+    }
+
+    function formatChangeLogValue(field, value) {
+        if (value === null || value === undefined || String(value).trim() === '') return '—';
+        if (field === 'semester_1_submitted_at' || field === 'semester_2_submitted_at') {
+            return formatChangeLogTime(value) || String(value);
+        }
+        return String(value);
+    }
+
+    // Read-only history for one school year record, from academic_record_change_log.
+    async function buildAdminChangeHistoryHtml(yearRecordId) {
+        let rows = [];
+        let loadError = '';
+        try {
+            const client = await getClient();
+            const { data, error } = await client
+                .from('academic_record_change_log')
+                .select('*')
+                .eq('school_year_record_id', yearRecordId)
+                .order('changed_at', { ascending: false })
+                .limit(300);
+            if (error) throw error;
+            rows = data || [];
+        } catch (err) {
+            loadError = err?.message || String(err);
+        }
+
+        let body;
+        if (loadError) {
+            body = `<p class="ar-supplemental-muted">Change history could not be loaded: ${escapeHtml(loadError)}</p>`;
+        } else if (!rows.length) {
+            body = '<p class="ar-supplemental-muted">No changes recorded yet. Logging started when the change log was added.</p>';
+        } else {
+            const items = rows.map((row) => {
+                const eventLabel = CHANGE_LOG_EVENT_LABELS[row.event] || row.event;
+                const who = row.actor_email || (row.actor_kind === 'system' ? 'System' : 'Unknown user');
+                const kind = row.actor_kind === 'staff' ? 'staff' : (row.actor_kind === 'family' ? 'family' : (row.actor_kind || ''));
+                const fieldLabel = row.field_name ? (CHANGE_LOG_FIELD_LABELS[row.field_name] || row.field_name) : '';
+                const course = row.course_label ? ` · ${escapeHtml(row.course_label)}` : '';
+                const hideValues = ['semester_1_submitted_at', 'semester_2_submitted_at'].includes(row.field_name);
+                const values = row.field_name && !hideValues
+                    ? `<div class="text-xs text-slate-600">${escapeHtml(fieldLabel)}: ${escapeHtml(formatChangeLogValue(row.field_name, row.old_value))} → ${escapeHtml(formatChangeLogValue(row.field_name, row.new_value))}</div>`
+                    : '';
+                const missing = Array.isArray(row.missing_items) && row.missing_items.length
+                    ? `<ul class="text-xs" style="color:#b91c1c;list-style:disc;padding-left:1.25rem">${row.missing_items.map((item) => `<li>${escapeHtml(item)}</li>`).join('')}</ul>`
+                    : '';
+                const note = row.note ? `<div class="text-xs text-slate-500">${escapeHtml(row.note)}</div>` : '';
+                const warn = row.event === 'year_confirmed_with_missing' ? ' style="color:#b91c1c"' : '';
+                return `
+                    <li class="py-1.5 border-b border-slate-100">
+                        <div class="text-sm"><span class="font-semibold"${warn}>${escapeHtml(eventLabel)}</span>${course}</div>
+                        ${values}
+                        ${missing}
+                        ${note}
+                        <div class="text-xs text-slate-500">${escapeHtml(formatChangeLogTime(row.changed_at))} · ${escapeHtml(who)}${kind ? ` (${escapeHtml(kind)})` : ''}</div>
+                    </li>`;
+            }).join('');
+            body = `<ul class="mt-1">${items}</ul>`;
+        }
+
+        return `
+            <details class="ar-supplemental-card ar-change-history mt-3" data-ar-change-history="${escapeHtml(yearRecordId)}">
+                <summary class="cursor-pointer text-sm font-semibold text-navy">Change history${rows.length ? ` (${rows.length})` : ''}</summary>
+                ${body}
+            </details>
+        `;
+    }
+
     async function renderAdminFamilyAcademicRecords(container, familyUserId) {
         if (!container) return;
 
@@ -4638,10 +4787,11 @@
                         const isActiveYear = activeYearId === yearRecord.id;
                         yearTabButtonsHtml += buildYearTabButton(student.id, yearRecord, isActiveYear);
                         const entries = await fetchGradeEntries(yearRecord.id);
+                        const historyHtml = await buildAdminChangeHistoryHtml(yearRecord.id);
                         yearTabPanelsHtml += buildYearTabPanel(
                             student.id,
                             yearRecord.id,
-                            buildSchoolYearDetailHtml(yearRecord, entries, student, { readonly: true, admin: true }),
+                            buildSchoolYearDetailHtml(yearRecord, entries, student, { readonly: true, admin: true }) + historyHtml,
                             isActiveYear
                         );
                     }
