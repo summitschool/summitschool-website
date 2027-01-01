@@ -126,6 +126,8 @@
     function isSemester2Open(yearRecord, date = new Date()) {
         if (!yearRecord || yearRecord.entry_type === 'backfill') return true;
         if (yearRecord.admin_reopened_at) return true;
+        // Once Semester 2 has been submitted, it stays reachable for corrections until the year is confirmed.
+        if (yearRecord.entry_type === 'current' && yearRecord.semester_2_submitted_at && !yearRecord.semester_2_locked) return true;
         return hasSemester1DeadlinePassed(yearRecord.school_year, date);
     }
 
@@ -631,6 +633,7 @@
                 ctx.entriesByYearId[yearRecordId] = entries;
             }
         }
+        rememberYearEntries(yearRecordId, entries);
 
         const detailOptions = ctx?.readonly
             ? { readonly: true, admin: Boolean(ctx.admin) }
@@ -1021,9 +1024,14 @@
 
     function buildSchoolYearDetailHtml(yearRecord, entries, student, options = {}) {
         const { readonly = false, admin = false } = options;
+        rememberYearEntries(yearRecord?.id, entries);
         const statusLabel = getYearStatusLabel(yearRecord);
         const reportLabel = yearRecord.entry_type === 'backfill' ? 'prior year record' : 'progress report';
-        const isLocked = yearRecord.year_locked || yearRecord.semester_1_locked || yearRecord.semester_2_locked;
+        const isLocked = yearRecord.entry_type === 'backfill'
+            ? Boolean(yearRecord.year_locked)
+            : (isYearFinalized(yearRecord)
+                || isSemester1LockedEffective(yearRecord)
+                || (isSemester2Submitted(yearRecord) && !canEditSemester(yearRecord, '2')));
         const exportHtml = isProgressReportExportable(yearRecord, options)
             ? buildProgressReportExportPanelHtml(yearRecord.id)
             : '';
@@ -1032,7 +1040,7 @@
         if (!readonly) {
             actionsHtml = yearRecord.entry_type === 'backfill'
                 ? renderBackfillActions(yearRecord)
-                : renderSemesterActions(yearRecord);
+                : renderSemesterActions(yearRecord, entries, student);
         } else if (admin && isLocked) {
             const name = escapeJsString(studentDisplayName(student));
             const schoolYear = escapeJsString(yearRecord.school_year);
@@ -1567,10 +1575,10 @@
         const vis1 = task?.visible_from_1;
         const vis2 = task?.visible_from_2;
 
-        if (!yearRecord?.semester_1_locked && vis1 && referenceDate >= vis1) {
+        if (!isSemester1LockedEffective(yearRecord) && vis1 && referenceDate >= vis1) {
             return '1';
         }
-        if (yearRecord?.semester_1_locked && !yearRecord?.semester_2_locked && vis2 && referenceDate >= vis2) {
+        if (isSemester1LockedEffective(yearRecord) && !isYearFinalized(yearRecord) && vis2 && referenceDate >= vis2) {
             return '2';
         }
         return null;
@@ -1817,7 +1825,12 @@
         });
     }
 
-    function mountAcademicRecordsDom(root, {
+    function mountAcademicRecordsDom(root, args) {
+        rememberEntriesByYearId(args.entriesByYearId);
+        return mountAcademicRecordsDomInner(root, args);
+    }
+
+    function mountAcademicRecordsDomInner(root, {
         user,
         students,
         yearsByStudent,
@@ -1835,6 +1848,7 @@
             });
         });
 
+        rememberEntriesByYearId(entriesByYearId);
         recordsLoadContext = {
             studentsById: Object.fromEntries(students.map((student) => [student.id, student])),
             yearsByStudent,
@@ -1997,9 +2011,10 @@
 
     function getProgressStatusLabel(yearRecord, gradeLevel = '') {
         if (!yearRecord) return 'No current year record';
-        if (yearRecord.semester_2_locked) return `${yearRecord.school_year} complete`;
+        if (isYearFinalized(yearRecord)) return `${yearRecord.school_year} complete`;
         const level = gradeLevel || yearRecord.grade_level;
-        if (yearRecord.semester_1_locked) return `Semester 2 due ${semester2DueDate(yearRecord.school_year, level)}`;
+        if (isSemester2Submitted(yearRecord)) return 'Semester 2 submitted — confirm the whole year';
+        if (isSemester1LockedEffective(yearRecord)) return `Semester 2 due ${semester2DueDate(yearRecord.school_year, level)}`;
         return 'Semester 1 due Dec 31';
     }
 
@@ -2326,7 +2341,9 @@
             .eq('school_year_record_id', schoolYearRecordId)
             .order('sort_order', { ascending: true });
         if (error) throw error;
-        return data || [];
+        const entries = data || [];
+        rememberYearEntries(schoolYearRecordId, entries);
+        return entries;
     }
 
     async function fetchSchoolYearsForStudents(studentIds) {
@@ -2371,6 +2388,7 @@
             });
         }
 
+        uniqueIds.forEach((yearId) => rememberYearEntries(yearId, byYear[yearId] || []));
         return byYear;
     }
 
@@ -2560,21 +2578,145 @@
         }
     }
 
+    // Course rows for a year record, remembered when entries are loaded so lock checks
+    // can tell whether a submitted Semester 1 was actually filled out.
+    const yearEntriesRegistry = new Map();
+
+    function rememberYearEntries(yearRecordId, entries) {
+        if (!yearRecordId || !Array.isArray(entries)) return;
+        yearEntriesRegistry.set(yearRecordId, entries);
+    }
+
+    function rememberEntriesByYearId(entriesByYearId) {
+        Object.entries(entriesByYearId || {}).forEach(([yearId, entries]) => rememberYearEntries(yearId, entries));
+    }
+
+    function knownYearEntries(yearRecord) {
+        if (!yearRecord) return null;
+        return yearEntriesRegistry.get(yearRecord.id) || null;
+    }
+
+    function trimmedField(value) {
+        return String(value ?? '').trim();
+    }
+
+    function courseLabel(entry, index) {
+        const name = trimmedField(entry?.course_name);
+        if (name) return `"${name}"`;
+        const type = entry?.course_type ? courseTypeMeta(entry.course_type).label : '';
+        return type ? `the ${type} row` : `course row ${index + 1}`;
+    }
+
+    // Semester 1 is incomplete when no course has a name, or a course row that is in use
+    // (named, or holding a grade) is missing its name or its Semester 1 grade.
+    function semester1MissingItems(entries) {
+        const rows = Array.isArray(entries) ? entries : [];
+        const missing = [];
+        const named = rows.filter((entry) => trimmedField(entry.course_name));
+        if (!named.length) missing.push('Add at least one course with a course name.');
+        rows.forEach((entry, index) => {
+            const name = trimmedField(entry.course_name);
+            const s1 = trimmedField(entry.semester_1_grade);
+            const s2 = trimmedField(entry.semester_2_grade);
+            if (!name && !s1 && !s2) return;
+            if (!name) missing.push(`Enter a course name for ${courseLabel(entry, index)}.`);
+            if (!s1) missing.push(`Enter the Semester 1 grade for ${courseLabel(entry, index)}.`);
+        });
+        return missing;
+    }
+
+    function isSemester1Incomplete(yearRecord) {
+        if (!yearRecord || yearRecord.entry_type === 'backfill') return false;
+        const entries = knownYearEntries(yearRecord);
+        if (!entries) return false;
+        return semester1MissingItems(entries).length > 0;
+    }
+
+    // A Semester 1 that was submitted blank or unfinished stays open for the family.
+    function isSemester1LockedEffective(yearRecord) {
+        return Boolean(yearRecord?.semester_1_locked) && !isSemester1Incomplete(yearRecord);
+    }
+
+    function isSemester2Submitted(yearRecord) {
+        return Boolean(yearRecord?.semester_2_submitted_at || yearRecord?.semester_2_locked);
+    }
+
+    // The whole year is final only after the end-of-year confirmation, which sets
+    // year_locked and semester_2_locked. Records finalized by the old flow (Semester 2
+    // submit set semester_2_locked) stay final. Admin reopen clears all three locks.
+    function isYearFinalized(yearRecord) {
+        if (!yearRecord) return false;
+        return Boolean(yearRecord.year_locked || yearRecord.semester_2_locked);
+    }
+
     function canEditSemester(yearRecord, semesterKey) {
         if (!yearRecord) return false;
         if (yearRecord.entry_type === 'backfill') {
             return !yearRecord.year_locked;
         }
+        if (isYearFinalized(yearRecord)) return false;
         if (isSchoolYearClosed(yearRecord.school_year)) {
             return Boolean(yearRecord.admin_reopened_at);
         }
-        if (semesterKey === '1') return !yearRecord.semester_1_locked;
-        if (semesterKey === '2') return !yearRecord.semester_2_locked;
+        if (semesterKey === '1') return !isSemester1LockedEffective(yearRecord);
+        if (semesterKey === '2') return true;
         return false;
+    }
+
+    // Lets My Tasks load course rows so an unfinished but submitted Semester 1 is treated as open.
+    async function primeYearEntries(yearRecords) {
+        const ids = (yearRecords || [])
+            .filter((year) => year && year.entry_type === 'current' && year.semester_1_locked && !knownYearEntries(year))
+            .map((year) => year.id);
+        if (!ids.length) return;
+        try {
+            await fetchGradeEntriesForYearRecords(ids);
+        } catch (err) {
+            console.warn('[Academic Records] Could not load courses for task status:', err?.message || err);
+        }
+    }
+
+    async function ensureYearEntriesKnown(yearRecord) {
+        if (!yearRecord || knownYearEntries(yearRecord)) return;
+        try {
+            await fetchGradeEntries(yearRecord.id);
+        } catch (err) {
+            console.warn('[Academic Records] Could not load courses for lock check:', err?.message || err);
+        }
+    }
+
+    // Whole-year completeness: courses, Semester 1 and Semester 2 grades, finals, and attendance.
+    function yearCompletionMissingItems(entries, attendance, gradeLevel) {
+        const rows = Array.isArray(entries) ? entries : [];
+        const missing = semester1MissingItems(rows);
+        const requirePercent = isHighSchoolGrade(gradeLevel);
+        rows.forEach((entry, index) => {
+            const name = trimmedField(entry.course_name);
+            const s1 = trimmedField(entry.semester_1_grade);
+            const s2 = trimmedField(entry.semester_2_grade);
+            if (!name && !s1 && !s2) return;
+            if (!s2) missing.push(`Enter the Semester 2 grade for ${courseLabel(entry, index)}.`);
+            if (name && (s1 || s2) && !trimmedField(getEffectiveFinal(entry, gradeLevel))) {
+                missing.push(`Enter the final grade for ${courseLabel(entry, index)}.`);
+            }
+            if (requirePercent && s2 && parsePercent(s2) === null) {
+                missing.push(`Use a percentage for the Semester 2 grade for ${courseLabel(entry, index)}.`);
+            }
+        });
+        const a1 = attendance?.semester_1_attendance_days;
+        const a2 = attendance?.semester_2_attendance_days;
+        if (a1 === null || a1 === undefined || a1 === '') missing.push('Enter Semester 1 attendance (school days attended).');
+        if (a2 === null || a2 === undefined || a2 === '') missing.push('Enter Semester 2 attendance (school days attended).');
+        return [...new Set(missing)];
+    }
+
+    function missingItemsMessage(intro, missing) {
+        return `${intro}\n\n${missing.map((item) => `• ${item}`).join('\n')}`;
     }
 
     async function submitSemester(yearRecord, semesterKey, ackName, entries, attendance = {}) {
         const client = await getClient();
+        await ensureYearEntriesKnown(yearRecord);
         if (!canEditSemester(yearRecord, semesterKey)) {
             throw new Error('This semester is locked. Contact the school office to request changes.');
         }
@@ -2585,7 +2727,23 @@
         const gradeLevel = yearRecord.grade_level;
         validateEntriesForSubmit(entries, yearRecord, gradeLevel, semesterKey);
         validateAttendanceForSubmit(yearRecord, semesterKey, attendance);
+        if (yearRecord.entry_type === 'current' && semesterKey === '1') {
+            const missing = semester1MissingItems(entries);
+            if (attendance.semester_1_attendance_days === null || attendance.semester_1_attendance_days === undefined) {
+                missing.push('Enter Semester 1 attendance (school days attended).');
+            }
+            if (missing.length) {
+                throw new Error(missingItemsMessage('Semester 1 is not complete yet, so it was not submitted. Please finish the following:', missing));
+            }
+        }
+        if (yearRecord.entry_type === 'current' && semesterKey === '2') {
+            const missing = yearCompletionMissingItems(entries, attendance, gradeLevel);
+            if (missing.length) {
+                throw new Error(missingItemsMessage('Semester 2 is not complete yet, so it was not submitted. Please finish the following:', missing));
+            }
+        }
         await saveGradeEntries(entries, gradeLevel);
+        rememberYearEntries(yearRecord.id, entries.map((entry) => ({ ...(entry || {}) })));
 
         const now = new Date().toISOString();
         const patch = { updated_at: now, admin_reopened_at: null, admin_reopened_note: null };
@@ -2610,8 +2768,9 @@
                 semester_1_ack_name: ackName,
             });
         } else {
+            // Semester 2 submit records the submission only. The year is locked later,
+            // by the end-of-year confirmation.
             Object.assign(patch, {
-                semester_2_locked: true,
                 semester_2_submitted_at: now,
                 semester_2_ack_name: ackName,
             });
@@ -2647,10 +2806,7 @@
             }
         }
 
-        if (data.entry_type === 'current' && semesterKey === '2') {
-            const { data: student } = await client.from('students').select('id').eq('id', yearRecord.student_id).maybeSingle();
-            await removeProgressReportTaskIfComplete(yearRecord.student_id, data);
-        }
+
 
         if (data.entry_type === 'backfill') {
             await maybeMarkPriorYearsComplete(yearRecord.student_id);
@@ -3017,7 +3173,7 @@
         if (yearRecord.entry_type === 'backfill') {
             return !yearRecord.year_locked;
         }
-        if (yearRecord.semester_1_locked && String(entry.semester_1_grade || '').trim()) {
+        if (isSemester1LockedEffective(yearRecord) && String(entry.semester_1_grade || '').trim()) {
             return false;
         }
         return canEditSemester(yearRecord, '1') || canEditSemester(yearRecord, '2');
@@ -3028,7 +3184,7 @@
         if (yearRecord.entry_type === 'backfill') {
             return !yearRecord.year_locked;
         }
-        if (yearRecord.semester_1_locked) return false;
+        if (isSemester1LockedEffective(yearRecord)) return false;
         return canEditSemester(yearRecord, '1') || canEditSemester(yearRecord, '2');
     }
 
@@ -3442,7 +3598,7 @@
                 visible_from_1: task.visible_from_1 || dues.visible_from_1,
                 visible_from_2: task.visible_from_2 || dues.visible_from_2,
             })
-            : (!current?.semester_1_locked ? '1' : (!current?.semester_2_locked ? '2' : null));
+            : (!isSemester1LockedEffective(current) ? '1' : (!isYearFinalized(current) ? '2' : null));
 
         const dueEntries = [
             {
@@ -3496,11 +3652,13 @@
             : (options.overdueIcon || '');
 
         let actionHint = `Enter ${name}'s grades in Academic Records.`;
-        if (current?.semester_2_locked) {
+        if (isYearFinalized(current)) {
             actionHint = `${currentYear} progress report is complete for ${name}.`;
         } else if (closed) {
             actionHint = `The ${currentYear} school year is closed. Contact the school office for changes.`;
-        } else if (current?.semester_1_locked) {
+        } else if (isSemester2Submitted(current)) {
+            actionHint = `Semester 2 is submitted — review and confirm the whole ${currentYear} year for ${name} in Academic Records.`;
+        } else if (isSemester1LockedEffective(current)) {
             actionHint = `Semester 1 is done — add Semester 2 grades, attendance, and finals for ${name} (due ${semester2DueDate(currentYear, student?.current_grade_level)}).`;
         } else {
             actionHint = `Add Semester 1 grades and attendance for ${name} (due Dec 31).`;
@@ -3884,6 +4042,7 @@
             const entriesByYearId = { ...mergedEntries, ...freshEntries };
 
             persistAcademicRecordsCache(user.id, students, yearsByStudent, yearRecordsById, entriesByYearId);
+            rememberEntriesByYearId(entriesByYearId);
 
             const catalogUnchanged = paintedFromCache
                 && persistentCache
@@ -3927,48 +4086,125 @@
         }
     }
 
-    function renderSemesterActions(yearRecord) {
+    function renderSemesterActions(yearRecord, entries = null, student = null) {
+        if (entries) rememberYearEntries(yearRecord.id, entries);
+        const rows = entries || knownYearEntries(yearRecord) || [];
         const parts = [];
+        const finalized = isYearFinalized(yearRecord);
+        const s2Submitted = isSemester2Submitted(yearRecord);
+        const gradeLevel = resolveGradeLevel(yearRecord, student);
+
+        if (finalized) {
+            const when = yearRecord.year_submitted_at || yearRecord.semester_2_submitted_at;
+            parts.push(buildSupplementalStatusCard(
+                `${yearRecord.school_year} confirmed complete${when ? ` ${new Date(when).toLocaleDateString()}` : ''}${yearRecord.year_ack_name ? ` by ${yearRecord.year_ack_name}` : ''}`,
+                { title: 'Year confirmed' }
+            ));
+            return parts.join('');
+        }
+
         if (canEditSemester(yearRecord, '1')) {
+            const unfinished = yearRecord.semester_1_locked && isSemester1Incomplete(yearRecord);
+            const note = unfinished
+                ? 'Semester 1 was submitted before it was filled out, so it is still open. Add each course and its Semester 1 grade, then submit Semester 1 again.'
+                : 'Type your full name to confirm grades and attendance are complete. Every course needs a name and a Semester 1 grade.';
             parts.push(`
                 <div class="ar-supplemental-card ar-accent-submit ar-submit-panel">
                     ${buildSupplementalCardHeader('Signature', 'Submit Semester 1')}
-                    <p class="ar-supplemental-muted ar-submit-note">Type your full name to confirm grades and attendance are complete.</p>
+                    <p class="ar-supplemental-muted ar-submit-note">${escapeHtml(note)}</p>
                     <input type="text" id="ack-s1-${yearRecord.id}" class="ar-supplemental-input" placeholder="Parent full name">
                     <button type="button" class="ar-supplemental-btn ar-supplemental-btn--primary"
                             onclick="window.AcademicRecords.submitFromSection('${yearRecord.id}', '1', this)">Submit Semester 1</button>
                 </div>
             `);
-        } else if (yearRecord.semester_1_locked) {
+        } else if (isSemester1LockedEffective(yearRecord)) {
             parts.push(buildSupplementalStatusCard(
                 `Semester 1 submitted ${yearRecord.semester_1_submitted_at ? new Date(yearRecord.semester_1_submitted_at).toLocaleDateString() : ''}`,
                 { title: 'Semester 1' }
             ));
         }
 
+        if (s2Submitted && canEditSemester(yearRecord, '2')) {
+            parts.push(buildYearConfirmationHtml(yearRecord, rows, gradeLevel));
+            return parts.join('');
+        }
+
         if (canEditSemester(yearRecord, '2')) {
             const sem2Open = isSemester2Open(yearRecord);
             const sem2PendingClass = sem2Open ? '' : ' ar-submit-panel--pending';
             const sem2Note = sem2Open
-                ? 'Type your full name to confirm grades and attendance are complete.'
+                ? 'Type your full name to submit Semester 2 grades and attendance. You will then review and confirm the whole year.'
                 : `Semester 2 opens after the Semester 1 deadline (${semester1DeadlineLabel(yearRecord.school_year)}).`;
             parts.push(`
                 <div class="ar-supplemental-card ar-accent-submit ar-submit-panel${sem2PendingClass}">
-                    ${buildSupplementalCardHeader('Signature', 'Submit Semester 2 & Final')}
+                    ${buildSupplementalCardHeader('Signature', 'Submit Semester 2')}
                     <p class="ar-supplemental-muted ar-submit-note">${escapeHtml(sem2Note)}</p>
                     <input type="text" id="ack-s2-${yearRecord.id}" class="ar-supplemental-input${sem2Open ? '' : ' ar-supplemental-input--pending'}" placeholder="Parent full name" ${sem2Open ? '' : 'disabled'}>
                     <button type="button" class="ar-supplemental-btn ar-supplemental-btn--primary"
-                            onclick="window.AcademicRecords.submitFromSection('${yearRecord.id}', '2', this)" ${sem2Open ? '' : 'disabled'}>Submit Semester 2 &amp; Final</button>
+                            onclick="window.AcademicRecords.submitFromSection('${yearRecord.id}', '2', this)" ${sem2Open ? '' : 'disabled'}>Submit Semester 2</button>
                 </div>
             `);
-        } else if (yearRecord.semester_2_locked) {
-            parts.push(buildSupplementalStatusCard(
-                `Semester 2 & final submitted ${yearRecord.semester_2_submitted_at ? new Date(yearRecord.semester_2_submitted_at).toLocaleDateString() : ''}`,
-                { title: 'Semester 2 & Final' }
-            ));
         }
 
         return parts.join('');
+    }
+
+    function buildYearConfirmationHtml(yearRecord, entries, gradeLevel) {
+        const rows = (entries || []).filter((entry) => (
+            trimmedField(entry.course_name) || trimmedField(entry.semester_1_grade) || trimmedField(entry.semester_2_grade)
+        ));
+        const isHs = isHighSchoolGrade(gradeLevel);
+        const attendance = {
+            semester_1_attendance_days: yearRecord.semester_1_attendance_days,
+            semester_2_attendance_days: yearRecord.semester_2_attendance_days,
+        };
+        const missing = yearCompletionMissingItems(entries || [], attendance, gradeLevel);
+        const dash = (value) => escapeHtml(trimmedField(value) || '—');
+        const reviewRows = rows.map((entry) => `
+            <tr class="border-b border-slate-100">
+                <td class="py-1.5 pr-2">${dash(entry.course_name)}</td>
+                <td class="py-1.5 px-2">${dash(entry.semester_1_grade)}</td>
+                <td class="py-1.5 px-2">${dash(entry.semester_2_grade)}</td>
+                <td class="py-1.5 pl-2">${dash(getEffectiveFinal(entry, gradeLevel))}</td>
+            </tr>
+        `).join('');
+        const a1 = yearRecord.semester_1_attendance_days;
+        const a2 = yearRecord.semester_2_attendance_days;
+        const total = (a1 ?? 0) + (a2 ?? 0);
+        const submitted = yearRecord.semester_2_submitted_at
+            ? ` ${new Date(yearRecord.semester_2_submitted_at).toLocaleDateString()}`
+            : '';
+        const missingHtml = missing.length
+            ? `<div class="ar-supplemental-muted" style="color:#b91c1c">
+                    <p class="font-semibold">Some items are still missing. Fill them in above before confirming:</p>
+                    <ul style="list-style:disc;padding-left:1.25rem">${missing.map((item) => `<li>${escapeHtml(item)}</li>`).join('')}</ul>
+               </div>`
+            : '';
+        const confirmHtml = missing.length
+            ? ''
+            : `<input type="text" id="ack-confirm-${yearRecord.id}" class="ar-supplemental-input" placeholder="Parent full name">
+               <button type="button" class="ar-supplemental-btn ar-supplemental-btn--primary"
+                       onclick="window.AcademicRecords.confirmYearFromSection('${yearRecord.id}', this)">Confirm the whole year is correct</button>`;
+        return `
+            <div class="ar-supplemental-card ar-accent-submit ar-submit-panel ar-year-confirm-panel">
+                ${buildSupplementalCardHeader('Final step', 'Review and confirm the whole year')}
+                <p class="ar-supplemental-muted ar-submit-note">Semester 2 was submitted${submitted}. Review both semesters, courses, final grades, and attendance. You can still change anything above until you confirm. After you confirm, the ${escapeHtml(yearRecord.school_year)} record is locked.</p>
+                <div class="overflow-x-auto">
+                    <table class="w-full text-sm">
+                        <thead><tr>
+                            <th class="text-left text-xs font-semibold text-slate-600 pb-1">Course</th>
+                            <th class="text-left text-xs font-semibold text-slate-600 pb-1">Sem 1${isHs ? ' %' : ''}</th>
+                            <th class="text-left text-xs font-semibold text-slate-600 pb-1">Sem 2${isHs ? ' %' : ''}</th>
+                            <th class="text-left text-xs font-semibold text-slate-600 pb-1">Final${isHs ? ' %' : ''}</th>
+                        </tr></thead>
+                        <tbody>${reviewRows || '<tr><td colspan="4" class="py-1.5">No courses entered.</td></tr>'}</tbody>
+                    </table>
+                </div>
+                <p class="ar-supplemental-muted">Attendance: Semester 1 ${a1 ?? '—'} days · Semester 2 ${a2 ?? '—'} days · Total ${a1 == null && a2 == null ? '—' : total} days</p>
+                ${missingHtml}
+                ${confirmHtml ? `<p class="ar-supplemental-muted ar-submit-note">Type your full name to confirm everything for the whole year is correct.</p>${confirmHtml}` : ''}
+            </div>
+        `;
     }
 
     function renderBackfillActions(yearRecord) {
@@ -4030,6 +4266,86 @@
                 expandState.scrollAnchor = yearRecordId;
             }
             await submitSemester(yearRecord, semesterKey, ackName, entries, attendance);
+            await loadAcademicRecords({ expandState });
+            if (typeof window.loadMyTasks === 'function') await window.loadMyTasks({ force: true });
+        } catch (err) {
+            await window.showAppAlert?.(err.message || String(err));
+        }
+    }
+
+    async function confirmYearFromSection(yearRecordId, triggerEl) {
+        const table = document.querySelector(`table[data-year-record-id="${yearRecordId}"]`);
+        const ack = triggerEl?.closest('.ar-submit-panel')?.querySelector('input[id^="ack-confirm-"]')
+            || document.getElementById(`ack-confirm-${yearRecordId}`);
+        const ackName = (ack?.value || '').trim();
+        if (!ackName) {
+            await window.showAppAlert?.('Please type your full name to confirm.');
+            return;
+        }
+        try {
+            const client = await getClient();
+            const { data: yearRecord, error: yearError } = await client
+                .from('student_school_years')
+                .select('*')
+                .eq('id', yearRecordId)
+                .single();
+            if (yearError) throw yearError;
+            if (yearRecord.entry_type !== 'current') {
+                throw new Error('Only current school year records use the end-of-year confirmation.');
+            }
+            if (isYearFinalized(yearRecord)) {
+                throw new Error('This school year is already confirmed.');
+            }
+            if (!isSemester2Submitted(yearRecord)) {
+                throw new Error('Submit Semester 2 before confirming the whole year.');
+            }
+            await ensureYearEntriesKnown(yearRecord);
+            if (!canEditSemester(yearRecord, '2')) {
+                throw new Error('This school year is locked. Contact the school office to request changes.');
+            }
+
+            const entries = collectEntriesFromTable(table);
+            const attendance = collectAttendanceFromPanel(yearRecordId);
+            const gradeLevel = yearRecord.grade_level;
+            validateEntriesForSubmit(entries, yearRecord, gradeLevel, '2');
+            const missing = yearCompletionMissingItems(entries, attendance, gradeLevel);
+            if (missing.length) {
+                throw new Error(missingItemsMessage('The year is not complete yet, so it was not confirmed. Please finish the following:', missing));
+            }
+
+            await saveGradeEntries(entries, gradeLevel);
+            rememberYearEntries(yearRecord.id, entries.map((entry) => ({ ...(entry || {}) })));
+
+            const now = new Date().toISOString();
+            const patch = {
+                updated_at: now,
+                year_locked: true,
+                year_submitted_at: now,
+                year_ack_name: ackName,
+                semester_1_locked: true,
+                semester_2_locked: true,
+                admin_reopened_at: null,
+                admin_reopened_note: null,
+            };
+            if (attendance.semester_1_attendance_days !== null && attendance.semester_1_attendance_days !== undefined) {
+                patch.semester_1_attendance_days = attendance.semester_1_attendance_days;
+            }
+            if (attendance.semester_2_attendance_days !== null && attendance.semester_2_attendance_days !== undefined) {
+                patch.semester_2_attendance_days = attendance.semester_2_attendance_days;
+            }
+            const { data, error } = await client
+                .from('student_school_years')
+                .update(patch)
+                .eq('id', yearRecord.id)
+                .select('*')
+                .single();
+            if (error) throw error;
+
+            await removeProgressReportTaskIfComplete(yearRecord.student_id, data);
+
+            const root = document.getElementById('academic-records-root');
+            const expandState = root ? captureExpandState(root) : null;
+            if (expandState) expandState.scrollAnchor = yearRecordId;
             await loadAcademicRecords({ expandState });
             if (typeof window.loadMyTasks === 'function') await window.loadMyTasks({ force: true });
         } catch (err) {
@@ -4240,11 +4556,12 @@
                 .eq('id', entryId)
                 .single();
             if (fetchError) throw fetchError;
+            await ensureYearEntriesKnown(yearRecord);
             if (!canRemoveCourseEntry(yearRecord, entry)) {
                 if (entry?.is_core) {
                     throw new Error('Core courses cannot be removed.');
                 }
-                if (yearRecord.entry_type === 'current' && yearRecord.semester_1_locked) {
+                if (yearRecord.entry_type === 'current' && isSemester1LockedEffective(yearRecord)) {
                     throw new Error('Added courses cannot be removed after Semester 1 is submitted. You can still add courses for Semester 2.');
                 }
                 throw new Error('This record is locked. Contact the school office to request changes.');
@@ -4410,6 +4727,8 @@
         handleAddBackfill,
         markNoPriorYears,
         submitFromSection,
+        primeYearEntries,
+        confirmYearFromSection,
         fetchStudents,
         ensureProgressReportTask,
         adminReopenSchoolYear,
